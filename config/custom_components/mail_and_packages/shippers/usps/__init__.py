@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
-import base64
+import contextlib
 import email
+import email.utils
 import logging
 import re
 import shutil
+from datetime import date, datetime
+from email.errors import HeaderParseError
+from email.header import decode_header, make_header
 from pathlib import Path
 from typing import Any
 
 import anyio
 from aioimaplib import IMAP4_SSL
-from bs4 import BeautifulSoup
 
 from custom_components.mail_and_packages.const import (
+    ASSET_ROOT,
     ATTR_COUNT,
     ATTR_EMAIL,
     ATTR_GRID_IMAGE_NAME,
@@ -31,23 +35,86 @@ from custom_components.mail_and_packages.const import (
     DEFAULT_CUSTOM_IMG_FILE,
     SENSOR_DATA,
 )
+from custom_components.mail_and_packages.shippers.base import Shipper
 from custom_components.mail_and_packages.utils.cache import EmailCache
-from custom_components.mail_and_packages.utils.date import get_formatted_date
+from custom_components.mail_and_packages.utils.date import (
+    get_formatted_date,
+    get_today,
+)
 from custom_components.mail_and_packages.utils.image import (
     _generate_mp4,
     cleanup_images,
     copy_overlays,
+    default_image_path,
     generate_delivery_gif,
     generate_grid_img,
-    io_save_file,
-    random_filename,
     resize_images,
 )
 from custom_components.mail_and_packages.utils.imap import email_fetch, email_search
 
-from .base import Shipper
+from .image import extract_jpeg_attachment, extract_usps_images
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def extract_digest_target_date(subject: str | None, current_date: date) -> date | None:
+    """Extract delivery date for USPS Daily Digest from subject line if present."""
+    if not subject:
+        return None
+    candidates: list[date] = []
+    # e.g., "Your Daily Digest for Sat, Nov 21" or "Your Daily Digest for Mon, Oct 31"
+    match = re.search(
+        r"Your Daily Digest for [A-Za-z]+,?\s+([A-Za-z]+)\s+(\d{1,2})",
+        subject,
+        re.IGNORECASE,
+    )
+    if match:
+        month_str, day_str = match.group(1), match.group(2)
+        for yr in (current_date.year, current_date.year - 1, current_date.year + 1):
+            with contextlib.suppress(ValueError):
+                candidates.append(
+                    datetime.strptime(f"{month_str} {day_str} {yr}", "%b %d %Y").date()
+                )
+    # e.g., "Your Daily Digest for Thu, 5/1 is ready to view"
+    match_slash = re.search(
+        r"Your Daily Digest for [A-Za-z]+,?\s+(\d{1,2})/(\d{1,2})",
+        subject,
+        re.IGNORECASE,
+    )
+    if match_slash:
+        month_num, day_num = int(match_slash.group(1)), int(match_slash.group(2))
+        for yr in (current_date.year, current_date.year - 1, current_date.year + 1):
+            with contextlib.suppress(ValueError):
+                candidates.append(date(yr, month_num, day_num))
+    if candidates:
+        return min(candidates, key=lambda d: abs((d - current_date).days))
+    return None
+
+
+def is_email_from_prior_day(
+    subject: str | None,
+    date_header: str | None,
+    target_date: date,
+) -> bool:
+    """Check if a USPS Informed Delivery email is from a prior day."""
+    subject_date = extract_digest_target_date(subject, target_date)
+    if subject_date is not None:
+        return subject_date < target_date
+
+    if date_header:
+        try:
+            parsed_dt = email.utils.parsedate_to_datetime(date_header)
+            if parsed_dt is not None:
+                email_date = (
+                    parsed_dt.astimezone().date()
+                    if parsed_dt.tzinfo
+                    else parsed_dt.date()
+                )
+                return email_date < target_date
+        except (ValueError, TypeError):
+            pass
+
+    return False
 
 
 class USPSShipper(Shipper):
@@ -78,13 +145,23 @@ class USPSShipper(Shipper):
 
         (server_response, data) = await self._search_informed_delivery(account)
 
-        # Bail out on error
-        if server_response != "OK" or data[0] is None:
-            return {ATTR_COUNT: image_count}
-
         # Setup image directory and overlays
         if not await self._setup_image_directory(config["image_output_path"]):
             return {ATTR_COUNT: image_count}
+
+        # If search failed or no email found, ensure no-mail image is set
+        if server_response != "OK" or data[0] is None:
+            await self._copy_nomail_image(
+                config["image_output_path"],
+                config["image_name"],
+                config["custom_img"],
+            )
+            return {
+                ATTR_COUNT: image_count,
+                ATTR_USPS_IMAGE: config["image_name"],
+                ATTR_IMAGE_PATH: config["image_output_path"],
+                ATTR_GRID_IMAGE_NAME: config["image_name"].replace(".gif", "_grid.png"),
+            }
 
         all_msg_content = ""
         if server_response == "OK":
@@ -107,9 +184,7 @@ class USPSShipper(Shipper):
         # Generate filtered list for GIF/MP4/Grid
         gif_images = images.copy()
         if not config.get("usps_placeholder", True):
-            placeholder_str = str(
-                Path(__file__).parent.parent / "image-no-mailpieces700.jpg"
-            )
+            placeholder_str = str(ASSET_ROOT / "image-no-mailpieces700.jpg")
             if placeholder_str in gif_images:
                 gif_images.remove(placeholder_str)
 
@@ -192,7 +267,7 @@ class USPSShipper(Shipper):
         # Old USPS format: plain-text email body contained the filename as a reference.
         # New format is handled in _extract_usps_images on properly decoded HTML.
         if re.compile(r"\bimage-no-mailpieces?700\.jpg\b").search(content) is not None:
-            placeholder = Path(__file__).parent.parent / "image-no-mailpieces700.jpg"
+            placeholder = ASSET_ROOT / "image-no-mailpieces700.jpg"
             placeholder_str = str(placeholder)
             if placeholder.exists() and placeholder_str not in images:
                 images.append(placeholder_str)
@@ -261,7 +336,7 @@ class USPSShipper(Shipper):
             target = Path(path) / name
             if target.is_file():
                 cleanup_images(path, name)
-            src = custom_img or str(Path(__file__).parent.parent / "mail_none.gif")
+            src = custom_img or str(ASSET_ROOT / "mail_none.gif")
             if not Path(src).is_absolute():
                 src = self.hass.config.path(src)
             shutil.copyfile(src, str(target))
@@ -274,10 +349,13 @@ class USPSShipper(Shipper):
 
     def _get_usps_config(self) -> dict:
         """Get USPS specific configuration."""
+        image_path = self.config.get("image_path")
+        if not image_path:
+            image_path = default_image_path(self.hass, self.config)
         return {
-            "image_output_path": self.config.get("image_path"),
+            "image_output_path": image_path,
             "gif_duration": self.config.get(CONF_DURATION),
-            "image_name": self.config.get("usps_image"),
+            "image_name": self.config.get("usps_image") or "usps_deliveries.gif",
             "gen_mp4": self.config.get(CONF_GENERATE_MP4),
             "custom_img": self.config.get(CONF_CUSTOM_IMG_FILE)
             or DEFAULT_CUSTOM_IMG_FILE,
@@ -337,6 +415,7 @@ class USPSShipper(Shipper):
         image_count: int,
         images: list,
         cache: EmailCache | None = None,
+        target_date: date | None = None,
     ) -> tuple[int, list, str]:
         """Process a single USPS Informed Delivery email."""
         if cache:
@@ -345,10 +424,31 @@ class USPSShipper(Shipper):
             msg_parts = (await email_fetch(account, num, "(RFC822)"))[1]
         _LOGGER.debug("Processing email number: %s", num)
         all_content = ""
+        check_date = target_date or get_today()
         for response_part in msg_parts:
             if isinstance(response_part, (bytes, bytearray)):
-                all_content += str(response_part, "utf-8", errors="ignore")
                 msg = email.message_from_bytes(response_part)
+                subject = msg.get("Subject")
+                if subject:
+                    # Decode all encoded words before applying digest-date precedence.
+                    # Keep the raw subject/date fallback if a header is malformed.
+                    with contextlib.suppress(
+                        LookupError, UnicodeError, HeaderParseError
+                    ):
+                        subject = str(make_header(decode_header(subject)))
+                date_header = msg.get("Date")
+
+                if is_email_from_prior_day(subject, date_header, check_date):
+                    _LOGGER.debug(
+                        "Skipping USPS email %s: digest is dated prior to %s (Subject: %s, Date: %s)",
+                        num,
+                        check_date,
+                        subject,
+                        date_header,
+                    )
+                    continue
+
+                all_content += str(response_part, "utf-8", errors="ignore")
                 for part in msg.walk():
                     if part.get_content_type() == "text/html":
                         (image_count, images) = await self._extract_usps_images(
@@ -374,48 +474,9 @@ class USPSShipper(Shipper):
         images: list,
     ) -> tuple[int, list]:
         """Extract images from an email part (HTML/Base64)."""
-        payload = part.get_payload(decode=True)
-        content = (
-            payload.decode("utf-8", "ignore")
-            if isinstance(payload, (bytes, bytearray))
-            else str(payload)
+        return await extract_usps_images(
+            self.hass, part, image_output_path, image_count, images
         )
-
-        # New USPS format: unscanned mailpieces use a div with a specific id.
-        # Check here on properly decoded HTML — raw RFC822 content is
-        # quoted-printable encoded and soft line breaks could split the string.
-        if "mailpiece-with-no-image-id" in content:
-            placeholder = Path(__file__).parent.parent / "image-no-mailpieces700.jpg"
-            placeholder_str = str(placeholder)
-            if placeholder.exists() and placeholder_str not in images:
-                images.append(placeholder_str)
-                image_count += 1
-                _LOGGER.debug(
-                    "Placeholder image found using: image-no-mailpieces700.jpg.",
-                )
-
-        if "data:image/jpeg;base64" not in content:
-            return image_count, images
-
-        soup = BeautifulSoup(content, "html.parser")
-        found_images = soup.find_all(id="mailpiece-image-src-id")
-
-        for image in found_images:
-            filename = random_filename()
-            img_data = str(image["src"]).split(",")[1]
-            try:
-                target_path = Path(image_output_path) / filename
-                await self.hass.async_add_executor_job(
-                    io_save_file,
-                    target_path,
-                    base64.b64decode(img_data),
-                )
-                images.append(str(target_path))
-                image_count += 1
-            except (OSError, ValueError, TypeError) as err:
-                _LOGGER.error("Error extracting image: %s", err)
-
-        return image_count, images
 
     async def _extract_jpeg_attachment(
         self,
@@ -425,24 +486,6 @@ class USPSShipper(Shipper):
         images: list,
     ) -> tuple[int, list]:
         """Extract image from JPEG attachment."""
-        _LOGGER.debug("Extracting image from email attachment")
-        filename = part.get_filename()
-        junkmail = ["mailer", "content", "package"]
-        if filename is None:
-            return image_count, images
-        if any(junk in filename for junk in junkmail):
-            return image_count, images
-
-        try:
-            target_path = Path(image_output_path) / filename
-            await self.hass.async_add_executor_job(
-                io_save_file,
-                target_path,
-                part.get_payload(decode=True),
-            )
-            images.append(str(target_path))
-            image_count += 1
-        except OSError as err:
-            _LOGGER.critical("Error opening filepath: %s", err)
-
-        return image_count, images
+        return await extract_jpeg_attachment(
+            self.hass, part, image_output_path, image_count, images
+        )

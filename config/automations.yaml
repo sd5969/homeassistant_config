@@ -1,37 +1,40 @@
 - id: '1610995679644'
   alias: Leaving Home
   description: ''
-  trigger:
-  - platform: zone
-    entity_id: person.sanjit
-    zone: zone.home
-    event: leave
-  condition:
+  triggers:
+  - trigger: zone.occupancy_cleared
+    options:
+      for: 00:00:00
+      zone: zone.home
+  conditions:
   - condition: state
     entity_id: input_boolean.guest_mode
     state: 'off'
-  action:
-  - scene: scene.full_off
-  - service: media_player.turn_off
-    data: {}
-    entity_id: media_player.49_tcl_roku_tv
-  - service: media_player.media_pause
-    data: {}
+  actions:
+  - action: scene.turn_on
+    target:
+      entity_id: scene.full_off
+  - data: {}
+    action: media_player.turn_off
+    target:
+      entity_id: media_player.living_room_apple_tv
+  - data: {}
     entity_id:
     - media_player.living_room
     - media_player.bedroom
     - media_player.bathroom
     - media_player.living_room_apple_tv
+    action: media_player.media_pause
   mode: single
 - id: '1610995780479'
   alias: Arriving Home
   description: ''
-  trigger:
-  - platform: zone
-    entity_id: person.sanjit
-    zone: zone.home
-    event: enter
-  condition:
+  triggers:
+  - trigger: zone.occupancy_detected
+    options:
+      for: 00:00:00
+      zone: zone.home
+  conditions:
   - condition: or
     conditions:
     - condition: sun
@@ -46,28 +49,29 @@
   - condition: state
     entity_id: input_boolean.guest_mode
     state: 'off'
-  action:
-  - service: scene.turn_on
-    target:
+  actions:
+  - target:
       entity_id: scene.living_room_on
     metadata: {}
+    action: scene.turn_on
   mode: single
 - id: '1610995829321'
   alias: Lights at Sunset
   description: ''
-  trigger:
-  - platform: sun
-    event: sunset
+  triggers:
+  - event: sunset
     offset: -0:45
-  condition:
-  - condition: zone
-    entity_id: person.sanjit
-    zone: zone.home
-  action:
-  - service: scene.turn_on
-    target:
+    trigger: sun
+  conditions:
+  - condition: zone.occupancy_is_detected
+    options:
+      for: 00:00:00
+      zone: zone.home
+  actions:
+  - target:
       entity_id: scene.full_on
     metadata: {}
+    action: scene.turn_on
   mode: single
 - alias: Play/Pause
   description: ''
@@ -127,12 +131,12 @@
 - id: '1681882371302'
   alias: Leaving Home - Vacuum
   description: ''
-  trigger:
-  - platform: zone
-    entity_id: person.sanjit
-    zone: zone.home
-    event: leave
-  condition:
+  triggers:
+  - trigger: zone.occupancy_cleared
+    options:
+      for: 00:00:00
+      zone: zone.home
+  conditions:
   - condition: numeric_state
     entity_id: vacuum.robovac
     attribute: battery_level
@@ -150,22 +154,22 @@
   - condition: state
     entity_id: input_boolean.guest_mode
     state: 'off'
-  action:
-  - service: vacuum.send_command
-    data:
+  actions:
+  - data:
       command: autoClean
     target:
       entity_id: vacuum.robovac
+    action: vacuum.send_command
   mode: single
 - id: '1681882632828'
   alias: Arriving Home - Vacuum
   description: ''
-  trigger:
-  - platform: zone
-    entity_id: person.sanjit
-    zone: zone.home
-    event: enter
-  condition:
+  triggers:
+  - trigger: zone.occupancy_detected
+    options:
+      for: 00:00:00
+      zone: zone.home
+  conditions:
   - condition: not
     conditions:
     - condition: or
@@ -180,24 +184,19 @@
       - condition: state
         entity_id: vacuum.robovac
         state: Charging
-  action:
-  - service: vacuum.return_to_base
-    data: {}
+  actions:
+  - data: {}
     target:
       entity_id: vacuum.robovac
+    action: vacuum.return_to_base
   mode: single
 - id: '1682490301965'
   alias: Daily Vacuum
   description: ''
-  trigger:
-  - platform: time
-    at: '10:00:00'
-  condition:
-  - condition: not
-    conditions:
-    - condition: zone
-      entity_id: person.sanjit
-      zone: zone.home
+  triggers:
+  - at: '10:00:00'
+    trigger: time
+  conditions:
   - condition: numeric_state
     entity_id: vacuum.robovac
     attribute: battery_level
@@ -215,12 +214,16 @@
   - condition: state
     entity_id: input_boolean.guest_mode
     state: 'off'
-  action:
-  - service: vacuum.send_command
-    data:
+  - condition: zone.occupancy_is_not_detected
+    options:
+      for: 00:00:00
+      zone: zone.home
+  actions:
+  - data:
       command: autoClean
     target:
       entity_id: vacuum.robovac
+    action: vacuum.send_command
   mode: single
 - alias: bedroom_off
   initial_state: true
@@ -554,12 +557,12 @@
   alias: Arrive Home Transfer Spotify to Living Room
   description: When I get home and Spotify is playing on my iPhone, move playback
     to the Living Room Sonos.
-  trigger:
-  - platform: state
-    entity_id: person.sanjit
+  triggers:
+  - entity_id: person.sanjit
     from: not_home
     to: home
-  condition:
+    trigger: state
+  conditions:
   - condition: state
     entity_id: media_player.spotify_sanjit_dutta
     state: playing
@@ -571,19 +574,25 @@
   - condition: state
     entity_id: input_boolean.guest_mode
     state: 'off'
-  action:
+  - condition: zone.occupancy_is_not_detected
+    options:
+      for: 00:00:00
+      zone: zone.home
+  actions:
   - delay:
       hours: 0
       minutes: 1
       seconds: 30
       milliseconds: 0
-  - service: media_player.play_media
-    data:
-      media_content_type: music
-      media_content_id: '{{ state_attr(''media_player.spotify_sanjit_dutta'', ''media_content_id'')
-        }}'
+  - data:
+      media:
+        media_content_id: '{{ state_attr(''media_player.spotify_sanjit_dutta'', ''media_content_id'')
+          }}'
+        media_content_type: music
+        metadata: {}
     target:
       entity_id: media_player.living_room
+    action: media_player.play_media
   mode: single
 - id: '1767135639124'
   alias: Alexa Living Room Lights
@@ -713,4 +722,52 @@
     data: {}
     target:
       entity_id: scene.turn_down
+  mode: single
+- id: '1796268539757'
+  alias: Alexa Lights On
+  description: ''
+  triggers:
+  - webhook_id: alexa_lights_on
+    allowed_methods:
+    - POST
+    - PUT
+    local_only: false
+    trigger: webhook
+  conditions: []
+  actions:
+  - metadata: {}
+    action: scene.turn_on
+    data: {}
+    target:
+      entity_id: scene.full_on
+  mode: single
+- id: '1796269105878'
+  alias: Christmas Lights Timer
+  description: ''
+  triggers:
+  - trigger: sun
+    event: sunset
+    offset: -00:45:00
+    id: 'on'
+  - trigger: time
+    at: 00:00:00
+    id: 'off'
+  actions:
+  - choose:
+    - conditions:
+      - condition: trigger
+        id: 'on'
+      sequence:
+      - action: switch.turn_on
+        target:
+          entity_id: switch.living_room_christmas_lights
+        data: {}
+    - conditions:
+      - condition: trigger
+        id: 'off'
+      sequence:
+      - action: switch.turn_off
+        target:
+          entity_id: switch.living_room_christmas_lights
+        data: {}
   mode: single

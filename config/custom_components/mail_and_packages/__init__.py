@@ -2,24 +2,29 @@
 
 import asyncio
 import logging
+import shutil
+from pathlib import Path
 
-from homeassistant.config_entries import ConfigEntry
+import anyio
+from homeassistant.config_entries import (
+    SOURCE_INTEGRATION_DISCOVERY,
+    ConfigEntry,
+    ConfigEntryState,
+)
 from homeassistant.const import (
     CONF_ACCESS_TOKEN,
-    CONF_HOST,
-    CONF_PASSWORD,
-    CONF_PORT,
     CONF_RESOURCES,
     CONF_TOKEN,
-    CONF_USERNAME,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import (
     config_validation as cv,
 )
 from homeassistant.helpers import (
     device_registry as dr,
 )
+from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.event import async_call_later
 
 from . import const
 from .const import (
@@ -62,6 +67,9 @@ from .const import (
     DOMAIN,
     ISSUE_URL,
     PLATFORMS,
+    SENSOR_TYPES,
+    SIGNAL_MAILBOX_UPDATED,
+    SUMMARY_PLATFORMS,
     VERSION,
 )
 from .coordinator import (
@@ -69,7 +77,16 @@ from .coordinator import (
     MailAndPackagesData,
     MailDataUpdateCoordinator,
 )
+from .migrate import async_migrate_entry
+from .summary import (
+    SummaryData,
+    is_summary_entry,
+    mailbox_entries,
+    summary_entry,
+    summary_keys,
+)
 from .utils.image import default_image_path, hash_file
+from .views import MailAndPackagesImageView
 
 __all__ = [
     "ATTR_IMAGE_NAME",
@@ -84,8 +101,12 @@ __all__ = [
     "CONF_AUTH_TYPE",
     "CONF_FEDEX_CUSTOM_IMG",
     "CONF_FEDEX_CUSTOM_IMG_FILE",
+    "CONF_FOLDER",
+    "CONF_FORWARDED_EMAILS",
     "CONF_GENERIC_CUSTOM_IMG",
     "CONF_GENERIC_CUSTOM_IMG_FILE",
+    "CONF_HOME_DEPOT_CUSTOM_IMG",
+    "CONF_HOME_DEPOT_CUSTOM_IMG_FILE",
     "CONF_IMAGE_SECURITY",
     "CONF_IMAP_SECURITY",
     "CONF_IMAP_TIMEOUT",
@@ -101,6 +122,7 @@ __all__ = [
     "DEFAULT_AMAZON_DAYS",
     "DEFAULT_FEDEX_CUSTOM_IMG_FILE",
     "DEFAULT_GENERIC_CUSTOM_IMG_FILE",
+    "DEFAULT_HOME_DEPOT_CUSTOM_IMG_FILE",
     "DEFAULT_UPS_CUSTOM_IMG_FILE",
     "DEFAULT_WALMART_CUSTOM_IMG_FILE",
     "DOMAIN",
@@ -110,6 +132,7 @@ __all__ = [
     "MailAndPackagesConfigEntry",
     "MailAndPackagesData",
     "MailDataUpdateCoordinator",
+    "async_migrate_entry",
     "const",
     "default_image_path",
     "hash_file",
@@ -140,6 +163,9 @@ async def async_setup_entry(
     config_entry: MailAndPackagesConfigEntry,
 ) -> bool:
     """Load the saved entities."""
+    if is_summary_entry(config_entry):
+        return await _async_setup_summary(hass, config_entry)
+
     _LOGGER.info(
         "Version %s is starting, if you have any issues please report them here: %s",
         VERSION,
@@ -164,6 +190,13 @@ async def async_setup_entry(
                     data={**config_entry.data, CONF_RESOURCES: sorted_resources},
                 )
 
+    # Ensure storage directory exists
+    storage_path_str = default_image_path(hass, config_entry)
+    storage_dir = Path(hass.config.path(storage_path_str))
+    await hass.async_add_executor_job(
+        lambda: storage_dir.mkdir(parents=True, exist_ok=True)
+    )
+
     # Setup the data coordinator
     coordinator = MailDataUpdateCoordinator(hass, config, config_entry)
 
@@ -180,17 +213,69 @@ async def async_setup_entry(
     # Fetch initial data in the background so setup doesn't block
     hass.async_create_task(coordinator.async_refresh())
 
+    # Register HTTP view for serving images if not already registered
+    if not hass.data.setdefault(DOMAIN, {}).get("view_registered") and getattr(
+        hass, "http", None
+    ):
+        hass.http.register_view(MailAndPackagesImageView(hass))
+        hass.data[DOMAIN]["view_registered"] = True
+
     await hass.config_entries.async_forward_entry_setups(config_entry, PLATFORMS)
 
     config_entry.async_on_unload(config_entry.add_update_listener(update_listener))
 
+    # Let the combined summary recalculate whenever this mailbox refreshes.
+    @callback
+    def _notify_summary() -> None:
+        async_dispatcher_send(hass, SIGNAL_MAILBOX_UPDATED)
+
+    config_entry.async_on_unload(coordinator.async_add_listener(_notify_summary))
+    _async_mailboxes_changed(hass)
+
     return True
+
+
+async def _async_setup_summary(
+    hass: HomeAssistant, config_entry: MailAndPackagesConfigEntry
+) -> bool:
+    """Set up the combined "All mailboxes" summary entry."""
+    config_entry.runtime_data = SummaryData(keys=summary_keys(hass, SENSOR_TYPES))
+    await hass.config_entries.async_forward_entry_setups(
+        config_entry, SUMMARY_PLATFORMS
+    )
+    return True
+
+
+@callback
+def _async_mailboxes_changed(hass: HomeAssistant) -> None:
+    """Offer or refresh the summary after mailboxes are added or removed."""
+    summary = summary_entry(hass)
+    if summary is None:
+        if len(mailbox_entries(hass)) >= 2:
+            hass.async_create_task(
+                hass.config_entries.flow.async_init(
+                    DOMAIN,
+                    context={"source": SOURCE_INTEGRATION_DISCOVERY},
+                    data={},
+                )
+            )
+        return
+
+    if summary.state is not ConfigEntryState.LOADED:
+        return
+    if summary.runtime_data.keys != summary_keys(hass, SENSOR_TYPES):
+        # A mailbox tracks sensors the summary does not have yet (or no longer).
+        hass.config_entries.async_schedule_reload(summary.entry_id)
+    else:
+        async_dispatcher_send(hass, SIGNAL_MAILBOX_UPDATED)
 
 
 async def update_listener(
     hass: HomeAssistant, config_entry: MailAndPackagesConfigEntry
 ) -> None:
     """Update listener."""
+    if is_summary_entry(config_entry):
+        return
     if config_entry.runtime_data:
         current_non_oauth_data = {
             k: v for k, v in config_entry.data.items() if k not in OAUTH_TOKEN_KEYS
@@ -212,6 +297,8 @@ async def async_remove_config_entry_device(  # pylint: disable-next=unused-argum
     device_entry: dr.DeviceEntry,
 ) -> bool:
     """Remove config entry from a device if its no longer present."""
+    if is_summary_entry(config_entry):
+        return True
     return not any(
         identifier
         for identifier in device_entry.identifiers
@@ -227,225 +314,43 @@ async def async_unload_entry(
     """Handle removal of an entry."""
     _LOGGER.debug("Attempting to unload sensors from the %s integration", DOMAIN)
 
+    summary = is_summary_entry(config_entry)
     unload_ok = all(
         await asyncio.gather(
             *[
                 hass.config_entries.async_forward_entry_unload(config_entry, platform)
-                for platform in PLATFORMS
+                for platform in (SUMMARY_PLATFORMS if summary else PLATFORMS)
             ],
         ),
     )
 
     if unload_ok:
         _LOGGER.debug("Successfully removed sensors from the %s integration", DOMAIN)
+        if not summary:
+            # Recalculate once this entry is no longer loaded.
+            async_call_later(
+                hass, 1, callback(lambda _now: _async_mailboxes_changed(hass))
+            )
 
     return unload_ok
 
 
-async def async_migrate_entry(hass, config_entry):
-    """Migrate an old config entry."""
-    version = config_entry.version
-    new_version = CONFIG_VER
+async def async_remove_entry(
+    hass: HomeAssistant,
+    config_entry: MailAndPackagesConfigEntry,
+) -> None:
+    """Handle removal of an entry and clean up its storage directory."""
+    if is_summary_entry(config_entry):
+        return
 
-    _LOGGER.debug("Migrating from version %s", version)
-    updated_config = {**config_entry.data}
-    updated_options = {**config_entry.options}
-
-    _migrate_legacy_versions(updated_config, version, config_entry)
-    _apply_default_config(updated_config)
-
-    # Ensure non-IMAP options are removed from data and moved to options
-    imap_keys = {
-        CONF_HOST,
-        CONF_PORT,
-        CONF_USERNAME,
-        CONF_PASSWORD,
-        CONF_IMAP_SECURITY,
-        CONF_VERIFY_SSL,
-        CONF_AUTH_TYPE,
-        *OAUTH_TOKEN_KEYS,
-    }
-    for key in list(updated_config.keys()):
-        if key not in imap_keys:
-            val = updated_config.pop(key)
-            if key not in updated_options:
-                updated_options[key] = val
-
-    if updated_config != config_entry.data or updated_options != config_entry.options:
-        hass.config_entries.async_update_entry(
-            config_entry,
-            data=updated_config,
-            options=updated_options,
-            version=new_version,
+    storage_path_str = default_image_path(hass, config_entry)
+    storage_dir = Path(hass.config.path(storage_path_str))
+    if await anyio.Path(storage_dir).exists():
+        _LOGGER.debug(
+            "Removing image directory for entry %s: %s",
+            config_entry.entry_id,
+            storage_dir,
         )
-
-    _LOGGER.debug("Migration complete to version %s", new_version)
-
-    return True
-
-
-def _migrate_legacy_versions(updated_config, version, config_entry):
-    """Handle migration of legacy versions."""
-    _migrate_versions_1_to_3(updated_config, version, config_entry)
-    _migrate_versions_4_to_16(updated_config, version)
-    _migrate_version_17(updated_config, version)
-    _migrate_version_18(updated_config, version)
-
-
-def _migrate_versions_1_to_3(updated_config, version, config_entry):
-    """Handle migration for versions 1 to 3."""
-    if version == 1:
-        if CONF_AMAZON_FWDS in updated_config:
-            if not isinstance(updated_config[CONF_AMAZON_FWDS], list):
-                updated_config[CONF_AMAZON_FWDS] = [
-                    x.strip() for x in updated_config[CONF_AMAZON_FWDS].split(",")
-                ]
-            else:
-                updated_config[CONF_AMAZON_FWDS] = []
-        else:
-            _LOGGER.warning("Missing configuration data: %s", CONF_AMAZON_FWDS)
-
-        # Force path change
-        updated_config[CONF_PATH] = "custom_components/mail_and_packages/images/"
-
-        # Always on image security
-        if not config_entry.data.get(CONF_IMAGE_SECURITY, False):
-            updated_config[CONF_IMAGE_SECURITY] = True
-
-        # Add default Amazon Days configuration
-        updated_config[CONF_AMAZON_DAYS] = DEFAULT_AMAZON_DAYS
-
-    # 2 -> 4
-    if version <= 2:
-        # Force path change
-        updated_config[CONF_PATH] = "custom_components/mail_and_packages/images/"
-
-        # Always on image security
-        if not config_entry.data.get(CONF_IMAGE_SECURITY, False):
-            updated_config[CONF_IMAGE_SECURITY] = True
-
-        # Add default Amazon Days configuration
-        updated_config[CONF_AMAZON_DAYS] = DEFAULT_AMAZON_DAYS
-
-    if version <= 3:
-        # Add default Amazon Days configuration
-        updated_config[CONF_AMAZON_DAYS] = DEFAULT_AMAZON_DAYS
-
-
-def _migrate_versions_4_to_16(updated_config, version):
-    """Handle migration for versions 4 to 16."""
-    _migrate_versions_4_to_7(updated_config, version)
-    _migrate_versions_15_to_16(updated_config, version)
-
-
-def _migrate_versions_4_to_7(updated_config, version):
-    """Handle migration for versions 4 to 7."""
-    if version <= 4:
-        if CONF_AMAZON_FWDS in updated_config and updated_config[CONF_AMAZON_FWDS] == [
-            '""',
-        ]:
-            updated_config[CONF_AMAZON_FWDS] = []
-
-    if version <= 5:
-        if CONF_VERIFY_SSL not in updated_config:
-            updated_config[CONF_VERIFY_SSL] = True
-
-    if version <= 6:
-        if CONF_IMAP_SECURITY not in updated_config:
-            updated_config[CONF_IMAP_SECURITY] = "SSL"
-
-    if version <= 7:
-        if CONF_AMAZON_DOMAIN not in updated_config:
-            updated_config[CONF_AMAZON_DOMAIN] = "amazon.com"
-
-
-def _migrate_versions_15_to_16(updated_config, version):
-    """Handle migration for versions 15 to 16."""
-    if version <= 15:
-        if updated_config.get(CONF_IMAP_SECURITY) == "startTLS":
-            updated_config[CONF_IMAP_SECURITY] = "SSL"
-        if CONF_AUTH_TYPE not in updated_config:
-            updated_config[CONF_AUTH_TYPE] = AUTH_TYPE_PASSWORD
-
-    if version <= 16:
-        if "auth" in updated_config:
-            auth_data = updated_config.pop("auth")
-            updated_config.update(auth_data)
-
-
-def _migrate_version_17(updated_config, version):
-    """Handle migration for version 17."""
-    if version <= 17:
-        fwds = updated_config.get(CONF_FORWARDED_EMAILS)
-        if isinstance(fwds, str):
-            if fwds and fwds != "(none)":
-                updated_config[CONF_FORWARDED_EMAILS] = [
-                    e.strip() for e in fwds.split(",") if e.strip()
-                ]
-            else:
-                updated_config.pop(CONF_FORWARDED_EMAILS, None)
-
-
-def _migrate_version_18(updated_config, version):
-    """Handle migration for version 18."""
-    if version <= 18:
-        if CONF_FOLDER in updated_config:
-            folder = updated_config[CONF_FOLDER]
-            if isinstance(folder, str):
-                updated_config[CONF_FOLDER] = folder.strip('"')
-            elif isinstance(folder, (list, tuple, set)):
-                updated_config[CONF_FOLDER] = [
-                    f.strip('"') for f in folder if isinstance(f, str)
-                ]
-
-
-def _apply_default_config(updated_config):
-    """Ensure default configurations are present."""
-    # Require configs on all migration paths
-    if CONF_PATH not in updated_config:
-        updated_config[CONF_PATH] = "custom_components/mail_and_packages/images/"
-
-    if CONF_RESOURCES not in updated_config:
-        updated_config[CONF_RESOURCES] = []
-
-    # Add default for image storage config
-    if CONF_STORAGE not in updated_config:
-        updated_config[CONF_STORAGE] = "custom_components/mail_and_packages/images/"
-
-    _apply_courier_image_defaults(updated_config)
-    _apply_walmart_generic_fedex_defaults(updated_config)
-
-
-def _apply_courier_image_defaults(updated_config):
-    """Apply default Amazon and UPS custom image configurations."""
-    if CONF_AMAZON_CUSTOM_IMG not in updated_config:
-        updated_config[CONF_AMAZON_CUSTOM_IMG] = False
-    if CONF_AMAZON_CUSTOM_IMG_FILE not in updated_config:
-        updated_config[CONF_AMAZON_CUSTOM_IMG_FILE] = DEFAULT_AMAZON_CUSTOM_IMG_FILE
-    if CONF_UPS_CUSTOM_IMG not in updated_config:
-        updated_config[CONF_UPS_CUSTOM_IMG] = False
-    if CONF_UPS_CUSTOM_IMG_FILE not in updated_config:
-        updated_config[CONF_UPS_CUSTOM_IMG_FILE] = DEFAULT_UPS_CUSTOM_IMG_FILE
-
-
-def _apply_walmart_generic_fedex_defaults(updated_config):
-    """Apply default Walmart, Generic and FedEx custom image configurations."""
-    if CONF_WALMART_CUSTOM_IMG not in updated_config:
-        updated_config[CONF_WALMART_CUSTOM_IMG] = False
-    if CONF_WALMART_CUSTOM_IMG_FILE not in updated_config:
-        updated_config[CONF_WALMART_CUSTOM_IMG_FILE] = DEFAULT_WALMART_CUSTOM_IMG_FILE
-    if CONF_GENERIC_CUSTOM_IMG not in updated_config:
-        updated_config[CONF_GENERIC_CUSTOM_IMG] = False
-    if CONF_GENERIC_CUSTOM_IMG_FILE not in updated_config:
-        updated_config[CONF_GENERIC_CUSTOM_IMG_FILE] = DEFAULT_GENERIC_CUSTOM_IMG_FILE
-
-    if CONF_FEDEX_CUSTOM_IMG not in updated_config:
-        updated_config[CONF_FEDEX_CUSTOM_IMG] = False
-    if CONF_FEDEX_CUSTOM_IMG_FILE not in updated_config:
-        updated_config[CONF_FEDEX_CUSTOM_IMG_FILE] = DEFAULT_FEDEX_CUSTOM_IMG_FILE
-    if CONF_HOME_DEPOT_CUSTOM_IMG not in updated_config:
-        updated_config[CONF_HOME_DEPOT_CUSTOM_IMG] = False
-    if CONF_HOME_DEPOT_CUSTOM_IMG_FILE not in updated_config:
-        updated_config[CONF_HOME_DEPOT_CUSTOM_IMG_FILE] = (
-            DEFAULT_HOME_DEPOT_CUSTOM_IMG_FILE
+        await hass.async_add_executor_job(
+            lambda: shutil.rmtree(storage_dir, ignore_errors=True)
         )

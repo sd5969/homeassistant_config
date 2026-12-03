@@ -98,6 +98,11 @@ scrape:
       sensor:
           - name: "AC Noise"
             select: "span"
+    - resource: http://192.168.1.40:1111/noise.html
+      scan_interval: 10
+      sensor:
+          - name: "Bedroom Noise"
+            select: "span"
 
 # sensor:  # legacy `platform: template` migrated to the top-level `template:` key below (HA 2026 deprecation)
 #   - platform: scrape
@@ -111,6 +116,10 @@ template:
         unique_id: ac_noise_bool
         state: >
           {{ states('sensor.ac_noise') | float > states('input_number.noise_detection_threshold') | float }}  {# use > 1.5 for summer/AC #}
+      - name: "Bedroom Noise (Boolean)"
+        unique_id: bedroom_noise_bool
+        state: >
+          {{ states('sensor.bedroom_noise') | float > states('input_number.noise_detection_threshold') | float }}
 #       living_room_tv_cc_volume:
 #         value_template: "{{ state_attr('media_player.living_room_tv', 'volume_level') | float }}"
 #         friendly_name: "Living Room TV Chromecast (Volume)"

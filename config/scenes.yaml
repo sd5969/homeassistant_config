@@ -848,21 +848,21 @@
       state: 'off'
     switch.bedroom_table_lamp:
       friendly_name: Bedroom Table Lamp
-      state: 'on'
+      state: 'off'
     light.bed_white_lamp_1:
       effect_list:
       - 'off'
       - candle
       supported_color_modes:
       - brightness
-      effect:
-      color_mode:
-      brightness:
+      effect: 'off'
+      color_mode: brightness
+      brightness: 102
       mode: normal
       dynamics: none
       friendly_name: Bedroom white lamp 1
       supported_features: 44
-      state: 'off'
+      state: 'on'
     light.hue_white_lamp_1:
       effect_list:
       - 'off'
@@ -907,3 +907,106 @@
       state: 'off'
   metadata: {}
   icon: mdi:bell-sleep
+- id: '1791083590467'
+  name: Prism
+  entities:
+    light.living_color_lamp_1:
+      min_color_temp_kelvin: 2000
+      max_color_temp_kelvin: 6535
+      effect_list:
+      - 'off'
+      - candle
+      - fire
+      - prism
+      - sparkle
+      - opal
+      - glisten
+      supported_color_modes:
+      - color_temp
+      - xy
+      effect: prism
+      color_mode: xy
+      brightness: 255
+      color_temp_kelvin:
+      hs_color:
+      - 267.479
+      - 93.333
+      rgb_color:
+      - 126
+      - 17
+      - 255
+      xy_color:
+      - 0.2115
+      - 0.076
+      mode: normal
+      dynamics: none
+      friendly_name: Living color lamp 1
+      supported_features: 44
+      state: 'on'
+    light.living_color_lamp_2:
+      min_color_temp_kelvin: 2000
+      max_color_temp_kelvin: 6535
+      effect_list:
+      - 'off'
+      - candle
+      - fire
+      - prism
+      - sparkle
+      - opal
+      - glisten
+      supported_color_modes:
+      - color_temp
+      - xy
+      effect: prism
+      color_mode: xy
+      brightness: 255
+      color_temp_kelvin:
+      hs_color:
+      - 267.479
+      - 93.333
+      rgb_color:
+      - 126
+      - 17
+      - 255
+      xy_color:
+      - 0.2115
+      - 0.076
+      mode: normal
+      dynamics: none
+      friendly_name: Living color lamp 2
+      supported_features: 44
+      state: 'on'
+    light.living_color_lamp_3:
+      min_color_temp_kelvin: 2000
+      max_color_temp_kelvin: 6535
+      effect_list:
+      - 'off'
+      - candle
+      - fire
+      - prism
+      - sparkle
+      - opal
+      - glisten
+      supported_color_modes:
+      - color_temp
+      - xy
+      effect: prism
+      color_mode: xy
+      brightness: 255
+      color_temp_kelvin:
+      hs_color:
+      - 267.479
+      - 93.333
+      rgb_color:
+      - 126
+      - 17
+      - 255
+      xy_color:
+      - 0.2115
+      - 0.076
+      mode: normal
+      dynamics: none
+      friendly_name: Living color lamp 3
+      supported_features: 44
+      state: 'on'
+  metadata: {}

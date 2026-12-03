@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Final
 
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass
@@ -12,10 +13,19 @@ from .entity import MailandPackagesBinarySensorEntityDescription
 
 DOMAIN = "mail_and_packages"
 DOMAIN_DATA = f"{DOMAIN}_data"
-VERSION = "0.5.31"
+ASSET_ROOT: Final[Path] = Path(__file__).parent
+VERSION = "0.6.9"
 ISSUE_URL = "http://github.com/moralmunky/Home-Assistant-Mail-And-Packages"
 PLATFORM = "sensor"
 PLATFORMS = ["binary_sensor", "camera", "sensor"]
+
+# Combined "All mailboxes" summary entry
+CONF_ENTRY_TYPE = "entry_type"
+ENTRY_TYPE_SUMMARY = "summary"
+SUMMARY_UNIQUE_ID = "all_mailboxes_summary"
+SUMMARY_PLATFORMS = ["sensor"]
+SUMMARY_DEVICE_NAME = "All mailboxes"
+SIGNAL_MAILBOX_UPDATED = f"{DOMAIN}_mailbox_updated"
 DATA = "data"
 COORDINATOR = "coordinator_mail"
 OVERLAY = ["overlay.png", "vignette.png", "white.png"]
@@ -32,6 +42,8 @@ ATTR_COUNT = "count"
 ATTR_CODE = "code"
 ATTR_GRID_IMAGE_NAME = "grid_image"
 ATTR_ORDER = "order"
+ATTR_ORDER_DETAILS = "order_details"
+ATTR_DELIVERY_DATE_PATTERN = "delivery_date_pattern"
 ATTR_TRACKING = "tracking"
 ATTR_TRACKING_NUM = "tracking_#"
 ATTR_IMAGE = "image"
@@ -51,6 +63,7 @@ ATTR_GENERIC_IMAGE = "generic_image"
 ATTR_USPS_IMAGE = "usps_image"
 ATTR_POST_DE_IMAGE = "post_de_image"
 ATTR_HOME_DEPOT_IMAGE = "home_depot_image"
+ATTR_BUTCHERBOX_IMAGE = "butcherbox_image"
 
 # Configuration Properties
 CONF_ALLOW_EXTERNAL = "allow_external"
@@ -71,7 +84,7 @@ CONF_POST_DE_CUSTOM_IMG = "post_de_custom_img"
 CONF_POST_DE_CUSTOM_IMG_FILE = "post_de_custom_img_file"
 CONF_HOME_DEPOT_CUSTOM_IMG = "home_depot_custom_img"
 CONF_HOME_DEPOT_CUSTOM_IMG_FILE = "home_depot_custom_img_file"
-CONF_STORAGE = "storage"
+CONF_STORAGE = "storage"  # Deprecated in favor of managed entry directories
 CONF_FOLDER = "folder"
 CONF_PATH = "image_path"
 CONF_DURATION = "gif_duration"
@@ -90,6 +103,7 @@ CONF_FORWARDED_EMAILS = "forwarded_emails"
 CONF_FORWARDING_HEADER = "forwarding_header"
 CONF_CUSTOM_DAYS = "custom_days"
 CONF_USPS_PLACEHOLDER = "usps_placeholder"
+CONF_EXCHANGE_MODE = "exchange_mode"
 
 # Defaults
 DEFAULT_CAMERA_NAME = "Mail USPS Camera"
@@ -143,6 +157,7 @@ DEFAULT_ALLOW_FORWARDED_EMAILS = False
 DEFAULT_FORWARDED_EMAILS = "(none)"
 DEFAULT_FORWARDING_HEADER = "(none)"
 DEFAULT_USPS_PLACEHOLDER = True
+DEFAULT_EXCHANGE_MODE = False
 
 # Amazon
 AMAZON_DOMAINS = [
@@ -161,7 +176,7 @@ AMAZON_DOMAINS = [
     "amazon.se",
 ]
 AMAZON_DELIVERED_SUBJECT = [
-    "Delivered: ",
+    "Delivered",
     "Your Amazon order has arrived!",
     "Consegna effettuata:",
     "Dostarczono:",
@@ -191,7 +206,8 @@ AMAZON_DELIVERING_SUBJECT = [
     "En cours de livraison",
 ]
 AMAZON_SHIPMENT_SUBJECT = [
-    "Shipped:",
+    "Shipped",
+    "Dispatched",
     "Enviado:",
     "Spedito:",
     "Versandt:",
@@ -200,7 +216,7 @@ AMAZON_SHIPMENT_SUBJECT = [
     *AMAZON_DELIVERING_SUBJECT,
 ]
 AMAZON_ORDERED_SUBJECT = [
-    "Ordered:",
+    "Ordered",
     "Pedido efetuado:",
     "Commandé",
 ]
@@ -213,11 +229,13 @@ AMAZON_EMAIL = [
 ]
 AMAZON_PACKAGES = "amazon_packages"
 AMAZON_ORDER = "amazon_order"
+AMAZON_ORDER_DETAILS = "amazon_order_details"
 AMAZON_DELIVERED = "amazon_delivered"
 AMAZON_DELIVERING = "amazon_delivering"
 AMAZON_IMG_LIST = [
     "us-prod-temp.s3.amazonaws.com",
     "gb-prod-temp.s3.eu-west-1.amazonaws.com",
+    "jp-prod-temp.s3.us-west-2.amazonaws.com",
 ]
 AMAZON_IMG_PATTERN = (
     "(https://)([\\w_-]+(?:(?:\\.[\\w_-]+)+))([\\w.,@?^=%&:/~+#-;]*[\\w@?^=%&/~+#-;])?"
@@ -253,6 +271,7 @@ AMAZON_TIME_PATTERN = [
     "In arrivo",
     "Zustellung:",
     "Ankunft",
+    "Expected by",
 ]
 AMAZON_TIME_PATTERN_END = [
     "Previously expected:",
@@ -274,6 +293,11 @@ AMAZON_TIME_PATTERN_REGEX = [
     "Arriving (\\w+ \\d+)",
     "Arriving (\\w+ ?\\d*)",
     "Arriving (\\w+)",
+    "Expected by (\\w+ \\d+) - (\\w+ \\d+)",
+    "Expected by (\\w+,? \\w+ \\d+)",
+    "Expected by (\\w+ \\d+)",
+    "Expected by (\\w+ ?\\d*)",
+    "Expected by (\\w+)",
     "Zustellung:? (heute)",
     "Zustellung:? (\\w+ \\d+) - (\\w+ \\d+)",
     "Zustellung:? (\\w+ \\d+)",
@@ -343,12 +367,13 @@ SENSOR_DATA = {
         "body_count": True,
     },
     "usps_tracking": {"pattern": ["9[2345]\\d{15,26}"]},
+    # Note: Only verified email addresses are matched here; display names
+    # (e.g. 'USPS Informed Delivery') are excluded to prevent IMAP spoofing.
     "usps_mail": {
         "email": [
             "USPSInformedDelivery@usps.gov",
             "USPSInformeddelivery@email.informeddelivery.usps.com",
             "USPSInformeddelivery@informeddelivery.usps.com",
-            "USPS Informed Delivery",
         ],
         "subject": ["Your Daily Digest"],
     },
@@ -357,7 +382,6 @@ SENSOR_DATA = {
             "USPSInformedDelivery@usps.gov",
             "USPSInformeddelivery@email.informeddelivery.usps.com",
             "USPSInformeddelivery@informeddelivery.usps.com",
-            "USPS Informed Delivery",
         ],
         "subject": ["Your Mail Was Delivered"],
     },
@@ -378,7 +402,7 @@ SENSOR_DATA = {
         "subject": [
             "UPS Update: Package Scheduled for Delivery Today",
             "UPS Update: Follow Your Delivery on a Live Map",
-            "UPS Pre-Arrival: Your Driver is Arriving Soon! Follow on a Live Map",
+            "UPS Pre-Arrival: Your Driver is Arriving Soon!",
             "UPS Update: Parcel Scheduled for Delivery Today",
             "Mise à jour UPS : Livraison du colis prévue demain",
             "Mise à jour UPS : Livraison du colis prévue aujourd'hui",
@@ -532,6 +556,7 @@ SENSOR_DATA = {
             "scheduled for delivery TODAY",
             "zostanie dziś do Państwa doręczona",
             "wird Ihnen heute",
+            r"wird Ihnen\s+(?:<[^>]+>|\*+)?\s*heute",
             "wird Ihnen voraussichtlich",
             "heute zwischen",
             " - Shipment is out with courier for delivery - ",
@@ -679,6 +704,20 @@ SENSOR_DATA = {
             "\\d{13}[A-Z0-9]{1,2}",
         ],
     },
+    # DPD UK
+    # No delivered-email pattern is registered until a genuine sample is available.
+    "dpd_uk_delivered": {},
+    "dpd_uk_delivering": {
+        "email": [
+            "yourorder@dpd.co.uk",
+            "yourdelivery@dpd.co.uk",
+        ],
+        "subject": [
+            "order will be delivered today between",
+        ],
+    },
+    "dpd_uk_packages": {},
+    "dpd_uk_tracking": {},
     # DPD
     "dpd_delivered": {
         "email": [
@@ -767,7 +806,10 @@ SENSOR_DATA = {
     # Australia Post
     "auspost_delivered": {
         "email": ["noreply@notifications.auspost.com.au"],
-        "subject": ["Your shipment has been delivered"],
+        "subject": [
+            "Your shipment has been delivered",
+            "Your parcel has been delivered",
+        ],
     },
     "auspost_delivering": {
         "email": ["noreply@notifications.auspost.com.au"],
@@ -952,7 +994,7 @@ SENSOR_DATA = {
             "delay",
         ],
     },
-    "home_depot_tracking": {"pattern": [r"\bWK\d{8}\b"]},
+    "home_depot_tracking": {"pattern": [r"\bW[KN]\d{8}\b"]},
     # Shopify (standard order-notification templates). Sender varies per
     # store; these cover Shopify's shared sending infrastructure. Stores
     # sending from their own domain need their sender added here.
@@ -976,6 +1018,28 @@ SENSOR_DATA = {
     "shopify_tracking": {
         "pattern": ["shipment from order #?([A-Za-z0-9()\\-]+)"],
     },
+    # ButcherBox (subscription meat/seafood boxes, US). Sends its own
+    # notifications for the whole shipment lifecycle from one address; the
+    # "Your order has shipped!" notice is deliberately not configured here
+    # per the in-transit exclusion in docs/architecture.md.
+    "butcherbox_delivering": {
+        "email": ["support@butcherbox.com", "butcherbox.com"],
+        "subject": ["Your box is out for delivery"],
+    },
+    "butcherbox_delivered": {
+        "email": ["support@butcherbox.com", "butcherbox.com"],
+        # The real subject ends in a package emoji, which is MIME-encoded in
+        # the header. email_search() always sends charset=None, so only the
+        # ASCII portion may be used as a search term.
+        "subject": ["Your order is HERE"],
+    },
+    "butcherbox_packages": {},
+    # ButcherBox's own shipment id (AfterShip "tracking clip" links), stable
+    # across the out-for-delivery and delivered emails so delivered dedupes
+    # against delivering. The per-email "Order Number #..." is NOT usable as
+    # a key: the shipped notice reports a different id namespace (7 digits)
+    # than the later emails for the same shipment (9 digits).
+    "butcherbox_tracking": {"pattern": [r"\b(SH\d{14,22})\b"]},
     # BuildingLink
     "buildinglink_delivered": {
         "email": ["notify@buildinglink.com"],
@@ -1329,6 +1393,59 @@ SENSOR_DATA = {
     },
     "db_schenker_packages": {},
     "db_schenker_tracking": {"pattern": ["\\d{10,16}"]},
+    # Vinted Go
+    "vinted_go_delivered": {
+        "email": ["no-reply@vinted.com"],
+        "subject": [
+            "Collect your parcel!",
+            "Your Vinted Go parcel has arrived and is ready to collect",
+            "is ready to collect",
+        ],
+    },
+    "vinted_go_delivering": {},
+    "vinted_go_packages": {},
+    "vinted_go_tracking": {
+        "pattern": ["#(\\d{10,20})", "Tracking code:[^\\d]*(\\d{10,20})"]
+    },
+    # Mondial Relay
+    "mondial_relay_delivered": {
+        "email": [
+            "noreply@mondialrelay.fr",
+            "no-reply@mondialrelay.fr",
+            "shipping@relay.vinted.com",
+        ],
+        "subject": [
+            "ligt voor je klaar",
+            "disponible dans votre Point Relais",
+            "disponible dans votre Locker",
+            "est arrivé au Point Relais",
+            "est arrivé dans votre Locker",
+        ],
+    },
+    "mondial_relay_delivering": {},
+    "mondial_relay_packages": {},
+    "mondial_relay_tracking": {"pattern": ["\\d{8,12}"]},
+    # bpost
+    "bpost_delivered": {
+        "email": ["noreply@communication.bpost.be"],
+        "subject": ["a été livré"],
+    },
+    "bpost_delivering": {
+        "email": ["noreply@communication.bpost.be"],
+        "subject": ["Nous livrerons votre colis"],
+        "body": ["aujourd’hui"],
+        "delivery_date_pattern": [
+            r"le\s+(\d{1,2}(?:(?:\s+[a-zA-Zéûùàèôîç]+(?:\s+\d{4})?)|\s*[-/]\s*\d{1,2}\s*[-/]\s*\d{2,4}))",
+        ],
+    },
+    "bpost_packages": {},
+    "bpost_tracking": {
+        "pattern": [
+            r"(?i)Code-barres\s+([A-Z0-9]+)",
+            r"\b(?:3232|3299)\d{14,20}\b",
+            r"\b[A-Z]{2}\d{9}[A-Z]{2}\b",
+        ],
+    },
 }
 
 # Sensor definitions
@@ -1640,6 +1757,25 @@ SENSOR_TYPES: Final[dict[str, SensorEntityDescription]] = {
         icon="mdi:package-variant-closed",
         key="dpd_com_pl_packages",
     ),
+    # DPD UK
+    "dpd_uk_delivering": SensorEntityDescription(
+        name="Mail DPD UK Delivering",
+        native_unit_of_measurement="package(s)",
+        icon="mdi:truck-delivery",
+        key="dpd_uk_delivering",
+    ),
+    "dpd_uk_delivered": SensorEntityDescription(
+        name="Mail DPD UK Delivered",
+        native_unit_of_measurement="package(s)",
+        icon="mdi:package-variant",
+        key="dpd_uk_delivered",
+    ),
+    "dpd_uk_packages": SensorEntityDescription(
+        name="Mail DPD UK Packages",
+        native_unit_of_measurement="package(s)",
+        icon="mdi:package-variant-closed",
+        key="dpd_uk_packages",
+    ),
     # DPD
     "dpd_delivering": SensorEntityDescription(
         name="Mail DPD Delivering",
@@ -1841,6 +1977,25 @@ SENSOR_TYPES: Final[dict[str, SensorEntityDescription]] = {
         native_unit_of_measurement="package(s)",
         icon="mdi:package-variant-closed",
         key="shopify_packages",
+    ),
+    # ButcherBox
+    "butcherbox_delivered": SensorEntityDescription(
+        name="Mail ButcherBox Delivered",
+        native_unit_of_measurement="package(s)",
+        icon="mdi:package-variant",
+        key="butcherbox_delivered",
+    ),
+    "butcherbox_delivering": SensorEntityDescription(
+        name="Mail ButcherBox Delivering",
+        native_unit_of_measurement="package(s)",
+        icon="mdi:truck-delivery",
+        key="butcherbox_delivering",
+    ),
+    "butcherbox_packages": SensorEntityDescription(
+        name="Mail ButcherBox Packages",
+        native_unit_of_measurement="package(s)",
+        icon="mdi:package-variant-closed",
+        key="butcherbox_packages",
     ),
     # BuildingLink
     "buildinglink_delivered": SensorEntityDescription(
@@ -2070,6 +2225,120 @@ SENSOR_TYPES: Final[dict[str, SensorEntityDescription]] = {
         icon="mdi:package-variant-closed",
         key="burd_packages",
     ),
+    # PostNord
+    "postnord_delivered": SensorEntityDescription(
+        name="Mail PostNord Delivered",
+        native_unit_of_measurement="package(s)",
+        icon="mdi:package-variant-closed",
+        key="postnord_delivered",
+    ),
+    "postnord_delivering": SensorEntityDescription(
+        name="Mail PostNord Delivering",
+        native_unit_of_measurement="package(s)",
+        icon="mdi:truck-delivery",
+        key="postnord_delivering",
+    ),
+    "postnord_packages": SensorEntityDescription(
+        name="Mail PostNord Packages",
+        native_unit_of_measurement="package(s)",
+        icon="mdi:package-variant-closed",
+        key="postnord_packages",
+    ),
+    # Bring
+    "bring_delivered": SensorEntityDescription(
+        name="Mail Bring Delivered",
+        native_unit_of_measurement="package(s)",
+        icon="mdi:package-variant-closed",
+        key="bring_delivered",
+    ),
+    "bring_delivering": SensorEntityDescription(
+        name="Mail Bring Delivering",
+        native_unit_of_measurement="package(s)",
+        icon="mdi:truck-delivery",
+        key="bring_delivering",
+    ),
+    "bring_packages": SensorEntityDescription(
+        name="Mail Bring Packages",
+        native_unit_of_measurement="package(s)",
+        icon="mdi:package-variant-closed",
+        key="bring_packages",
+    ),
+    # DB Schenker
+    "db_schenker_delivered": SensorEntityDescription(
+        name="Mail DB Schenker Delivered",
+        native_unit_of_measurement="package(s)",
+        icon="mdi:package-variant-closed",
+        key="db_schenker_delivered",
+    ),
+    "db_schenker_delivering": SensorEntityDescription(
+        name="Mail DB Schenker Delivering",
+        native_unit_of_measurement="package(s)",
+        icon="mdi:truck-delivery",
+        key="db_schenker_delivering",
+    ),
+    "db_schenker_packages": SensorEntityDescription(
+        name="Mail DB Schenker Packages",
+        native_unit_of_measurement="package(s)",
+        icon="mdi:package-variant-closed",
+        key="db_schenker_packages",
+    ),
+    # Vinted Go
+    "vinted_go_delivered": SensorEntityDescription(
+        name="Mail Vinted Go Delivered",
+        native_unit_of_measurement="package(s)",
+        icon="mdi:package-variant",
+        key="vinted_go_delivered",
+    ),
+    "vinted_go_delivering": SensorEntityDescription(
+        name="Mail Vinted Go Delivering",
+        native_unit_of_measurement="package(s)",
+        icon="mdi:truck-delivery",
+        key="vinted_go_delivering",
+    ),
+    "vinted_go_packages": SensorEntityDescription(
+        name="Mail Vinted Go Packages",
+        native_unit_of_measurement="package(s)",
+        icon="mdi:package-variant-closed",
+        key="vinted_go_packages",
+    ),
+    # Mondial Relay
+    "mondial_relay_delivered": SensorEntityDescription(
+        name="Mail Mondial Relay Delivered",
+        native_unit_of_measurement="package(s)",
+        icon="mdi:package-variant",
+        key="mondial_relay_delivered",
+    ),
+    "mondial_relay_delivering": SensorEntityDescription(
+        name="Mail Mondial Relay Delivering",
+        native_unit_of_measurement="package(s)",
+        icon="mdi:truck-delivery",
+        key="mondial_relay_delivering",
+    ),
+    "mondial_relay_packages": SensorEntityDescription(
+        name="Mail Mondial Relay Packages",
+        native_unit_of_measurement="package(s)",
+        icon="mdi:package-variant-closed",
+        key="mondial_relay_packages",
+    ),
+    # bpost
+    "bpost_delivering": SensorEntityDescription(
+        name="Mail bpost Delivering",
+        native_unit_of_measurement="package(s)",
+        icon="mdi:truck-delivery",
+        key="bpost_delivering",
+    ),
+    "bpost_delivered": SensorEntityDescription(
+        name="Mail bpost Delivered",
+        native_unit_of_measurement="package(s)",
+        icon="mdi:package-variant",
+        key="bpost_delivered",
+    ),
+    "bpost_packages": SensorEntityDescription(
+        name="Mail bpost Packages",
+        native_unit_of_measurement="package(s)",
+        icon="mdi:package-variant-closed",
+        key="bpost_packages",
+    ),
     ###
     # !!! Insert new sensors above these summary sensors !!!
     ###
@@ -2153,6 +2422,7 @@ CAMERA_DATA = {
     "amazon_camera": ["Mail Amazon Delivery Camera"],
     "walmart_camera": ["Mail Walmart Delivery Camera"],
     "home_depot_camera": ["Mail Home Depot Delivery Camera"],
+    "butcherbox_camera": ["Mail ButcherBox Delivery Camera"],
     "fedex_camera": ["Mail FedEx Delivery Camera"],
     "generic_camera": ["Mail Generic Delivery Camera"],
     "post_de_camera": ["Mail Post DE Camera"],
@@ -2165,71 +2435,21 @@ CAMERA_EXTRACTION_CONFIG = {
         "image_type": "jpeg",
         "cid_name": "deliveryPhoto",
     },
+    # Walmart's delivery photo has been seen as both PNG and JPEG, so accept either.
     "walmart": {
-        "image_type": "png",
+        "image_type": ["png", "jpeg"],
         "cid_name": "deliveryProofLabel",
     },
     "fedex": {
         "image_type": "jpeg",
         "attachment_filename_pattern": "delivery",
     },
-    # PostNord
-    "postnord_delivered": SensorEntityDescription(
-        name="Mail PostNord Delivered",
-        native_unit_of_measurement="package(s)",
-        icon="mdi:package-variant-closed",
-        key="postnord_delivered",
-    ),
-    "postnord_delivering": SensorEntityDescription(
-        name="Mail PostNord Delivering",
-        native_unit_of_measurement="package(s)",
-        icon="mdi:truck-delivery",
-        key="postnord_delivering",
-    ),
-    "postnord_packages": SensorEntityDescription(
-        name="Mail PostNord Packages",
-        native_unit_of_measurement="package(s)",
-        icon="mdi:package-variant-closed",
-        key="postnord_packages",
-    ),
-    # Bring
-    "bring_delivered": SensorEntityDescription(
-        name="Mail Bring Delivered",
-        native_unit_of_measurement="package(s)",
-        icon="mdi:package-variant-closed",
-        key="bring_delivered",
-    ),
-    "bring_delivering": SensorEntityDescription(
-        name="Mail Bring Delivering",
-        native_unit_of_measurement="package(s)",
-        icon="mdi:truck-delivery",
-        key="bring_delivering",
-    ),
-    "bring_packages": SensorEntityDescription(
-        name="Mail Bring Packages",
-        native_unit_of_measurement="package(s)",
-        icon="mdi:package-variant-closed",
-        key="bring_packages",
-    ),
-    # DB Schenker
-    "db_schenker_delivered": SensorEntityDescription(
-        name="Mail DB Schenker Delivered",
-        native_unit_of_measurement="package(s)",
-        icon="mdi:package-variant-closed",
-        key="db_schenker_delivered",
-    ),
-    "db_schenker_delivering": SensorEntityDescription(
-        name="Mail DB Schenker Delivering",
-        native_unit_of_measurement="package(s)",
-        icon="mdi:truck-delivery",
-        key="db_schenker_delivering",
-    ),
-    "db_schenker_packages": SensorEntityDescription(
-        name="Mail DB Schenker Packages",
-        native_unit_of_measurement="package(s)",
-        icon="mdi:package-variant-closed",
-        key="db_schenker_packages",
-    ),
+    # ButcherBox's emails carry no photo; its boxes ship with GLS USA, whose
+    # public tracking API serves one for the shipment (utils/gls_us.py).
+    "butcherbox": {
+        "image_type": "jpeg",
+        "photo_source": "gls_us",
+    },
 }
 
 # Sensor Index
@@ -2265,6 +2485,7 @@ SHIPPERS = [
     "auspost",
     "inpost_pl",
     "dpd_com_pl",
+    "dpd_uk",
     "dpd",
     "gls",
     "dhl_parcel_nl",
@@ -2284,6 +2505,10 @@ SHIPPERS = [
     "bring",
     "db_schenker",
     "shopify",
+    "butcherbox",
+    "vinted_go",
+    "mondial_relay",
+    "bpost",
 ]
 
 # Authentication types
