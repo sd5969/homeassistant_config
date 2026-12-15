@@ -846,9 +846,6 @@
     switch.string_lights:
       friendly_name: String Lights
       state: 'off'
-    switch.bedroom_table_lamp:
-      friendly_name: Bedroom Table Lamp
-      state: 'off'
     light.bed_white_lamp_1:
       effect_list:
       - 'off'
